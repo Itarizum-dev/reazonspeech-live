@@ -134,6 +134,19 @@ class TranscriptionsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200, await response.text())
         self.assertEqual(await response.json(), {"text": "ことば4ことば6"})
 
+    async def test_chunked_aggregate_upload_limit_and_unknown_fields(self):
+        response = await self.post(wav_bytes([0] * 10), **{"known_speaker_names[]": "a"})
+        self.assertEqual(response.status, 400)
+        self.assertEqual((await response.json())["error"]["param"], "known_speaker_names[]")
+        with patch("reazonspeech_server.app.MAX_UPLOAD_BYTES", 200):
+            form = aiohttp.FormData()
+            form.add_field("language", "ja")
+            form.add_field("prompt", "a" * 150)
+            form.add_field("file", wav_bytes([0] * 10), filename="audio.wav")
+            response = await self.client.post("/v1/audio/transcriptions", data=form, chunked=True)
+        self.assertEqual(response.status, 413)
+        self.assertEqual(self.runtime.seen, [])
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for timeout test")
     async def test_decode_timeout_has_json_error(self):
         with patch("reazonspeech_server.audio.DECODE_TIMEOUT_SECONDS", 0):

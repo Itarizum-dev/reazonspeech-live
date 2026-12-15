@@ -3,7 +3,8 @@ import json
 import logging
 
 import numpy as np
-from aiohttp import WSMsgType, web
+from aiohttp import BodyPartReader, WSMsgType, web
+from multidict import MultiDict
 
 from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
 
@@ -87,23 +88,81 @@ def split_speech(segmenter, samples):
     return segmenter.accept(samples) + segmenter.flush()
 
 
-def openai_error(status, message):
-    return web.json_response(
-        {"error": {"message": message, "type": "invalid_request_error"}}, status=status
-    )
+FORM_FIELDS = frozenset({
+    "file", "model", "language", "prompt", "response_format", "stream", "temperature",
+    "timestamp_granularities[]", "timestamp_granularities", "chunking_strategy", "include[]", "include",
+})
+
+
+class InvalidForm(ValueError):
+    def __init__(self, message, param=None):
+        super().__init__(message)
+        self.param = param
+
+
+def openai_error(status, message, *, param=None):
+    error = {"message": message, "type": "invalid_request_error"}
+    if param is not None:
+        error["param"] = param
+    return web.json_response({"error": error}, status=status)
+
+
+async def read_audio_form(request):
+    if request.content_type != "multipart/form-data":
+        raise InvalidForm("multipart/form-data is required")
+    if (request.content_length or 0) > MAX_UPLOAD_BYTES:
+        raise AudioTooLong("multipart upload exceeds the maximum size")
+    reader = await request.multipart()
+    form = MultiDict()
+    upload = None
+    total = 0
+    parts = 0
+    async for part in reader:
+        parts += 1
+        if not isinstance(part, BodyPartReader) or parts > 16:
+            raise InvalidForm("invalid multipart part")
+        name = part.name
+        if name not in FORM_FIELDS:
+            raise InvalidForm("unsupported multipart field", name)
+        if (name == "file" and upload is not None) or (
+            name in form and name not in ("timestamp_granularities[]", "timestamp_granularities")
+        ):
+            raise InvalidForm("duplicate multipart field", name)
+        if part.headers.get("Content-Encoding", "identity").lower() != "identity" or (
+            part.headers.get("Content-Transfer-Encoding", "binary").lower() not in ("binary", "8bit")
+        ):
+            raise InvalidForm("encoded multipart parts are not supported", name)
+        data = bytearray()
+        while chunk := await part.read_chunk(65536):
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise AudioTooLong("multipart upload exceeds the maximum size")
+            if name != "file" and len(data) + len(chunk) > 4096:
+                raise InvalidForm("multipart field is too long", name)
+            data.extend(chunk)
+        if name == "file":
+            upload = data
+        else:
+            try:
+                form.add(name, data.decode("utf-8"))
+            except UnicodeError as error:
+                raise InvalidForm("multipart field must be UTF-8", name) from error
+    if upload is None:
+        raise InvalidForm("file is required", "file")
+    return form, upload
 
 
 async def transcriptions(request):
     runtime = request.app[RUNTIME_KEY]
     try:
-        form = await request.post()
-    except web.HTTPRequestEntityTooLarge:
-        return openai_error(413, "audio file exceeds the maximum upload size")
+        form, upload = await read_audio_form(request)
+    except (AudioTooLong, web.HTTPRequestEntityTooLarge):
+        return openai_error(413, "multipart upload exceeds the maximum size")
+    except InvalidForm as error:
+        return openai_error(400, str(error), param=error.param)
     except (ValueError, AssertionError):
         return openai_error(400, "invalid multipart form")
-    upload = form.get("file")
-    if not isinstance(upload, web.FileField):
-        return openai_error(400, "file is required")
+
     response_format = form.get("response_format", "json")
     if response_format not in ("json", "text", "verbose_json"):
         return openai_error(400, "response_format must be json, text or verbose_json")
@@ -123,7 +182,7 @@ async def transcriptions(request):
     if "chunking_strategy" in form or "include[]" in form or "include" in form:
         return openai_error(400, "chunking_strategy and include are not supported")
     try:
-        samples = await decode_audio(await asyncio.to_thread(upload.file.read, MAX_UPLOAD_BYTES + 1))
+        samples = await decode_audio(upload)
     except AudioTooLong as error:
         return openai_error(413, str(error))
     except DecodeTimedOut as error:
