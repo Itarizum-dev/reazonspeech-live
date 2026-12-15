@@ -36,7 +36,7 @@ curl http://localhost:9090/health
 
 同じComposeネットワーク上のクライアントからは `reazonspeech-server:9090`、ホスト上のクライアントからは `localhost:9090` に接続できます。既定ではホストの `127.0.0.1` にだけポートを公開します。`STT_PORT` を変えた場合は、そのポートに読み替えてください。
 
-別のホストから利用する場合は、TLS（`wss://`）、アクセス制御、接続数と送信量の制限を備えたリバースプロキシを前段に置いてください。プロキシから別ホストの本サーバーへ接続する必要がある場合だけ、`STT_BIND_ADDRESS` を到達可能なインターフェースのアドレスに変更し、ファイアウォールでプロキシからの接続に制限してください。このサーバー自体に認証機能はありません。音声データを扱うため、認証なしでインターネットへ直接公開しないでください。
+別のホストから利用する場合は、TLS（`wss://`）、アクセス制御、接続数と送信量の制限を備えたリバースプロキシを前段に置いてください。プロキシから別ホストの本サーバーへ接続する必要がある場合だけ、`STT_BIND_ADDRESS` を到達可能なインターフェースのアドレスに変更し、ファイアウォールでプロキシからの接続に制限してください。[共有サーバーの設定](docs/shared-service.md)を読み、共有時は `STT_API_KEY` による Bearer 認証を有効にしてください。認証なしでインターネットへ直接公開しないでください。
 
 ## WebSocketプロトコル
 
@@ -74,7 +74,7 @@ curl http://127.0.0.1:9090/v1/audio/transcriptions \
 | ファイル | 8/16/32-bit PCM WAV、WebM/Opus、MP3（MPEG audio）、M4A/AAC、MP4（音声トラック）、OGG、FLAC |
 | 内部音声 | 16 kHz / mono / float32。PCM WAV は従来と同じ経路、その他は FFmpeg で正規化 |
 | 形式 | `json`（既定、`{"text": …}`）、`text`、`verbose_json`（発話区間と秒単位の時刻） |
-| モデル | `reazonspeech-k2-v2`。旧クライアントの `whisper-1` は同じ日本語モデルへの互換エイリアスで、Whisper は起動しません |
+| モデル | `GET /v1/models` で実際のモデル `reazonspeech-k2-v2` を返します。ファイル API の `whisper-1` は同じ日本語モデルへの互換エイリアスで、Whisper は起動しません |
 | オプション | 言語は未指定または `ja`、時刻指定は `verbose_json` + `timestamp_granularities[]=segment` のみ。空でない prompt、非既定 temperature、stream=true、SRT/VTT、単語時刻、話者分離は未対応 |
 | 制限 | アップロード最大 25 MiB、デコード後30分、FFmpeg デコード処理45秒。過大入力は 413、空・破損・非対応ファイルや無効なパラメータは 400、デコード時間超過は 504 |
 
@@ -91,7 +91,7 @@ with open("sample.m4a", "rb") as audio:
 print(result.text)
 ```
 
-Open WebUI は **STT Engine: OpenAI**、**API Base URL: http://<server>:9090/v1**、**Model: reazonspeech-k2-v2** を設定します。Open WebUI がコンテナ内で動く場合、`127.0.0.1` はそのコンテナ自身なので、STT に達するコンテナ名またはホストのアドレスを指定します。v0.14.0 のマイク録音ソースでは WebM/Opus、OGG/Opus、MP4、WAV がブラウザに応じて選択されます。互換対象は multipart のファイル転送です。JSON の `input_audio` 送信は非対応です。
+Open WebUI は **STT Engine: OpenAI**、**Request Format: multipart**、**API Base URL: http://<server>:9090/v1**、**Model: reazonspeech-k2-v2** を設定します。認証を有効にした場合は Open WebUI のサーバー側 STT 設定に専用キーを指定します。Open WebUI がコンテナ内で動く場合、`127.0.0.1` はそのコンテナ自身なので、STT に達するコンテナ名またはホストのアドレスを指定します。v0.14.0 のマイク録音ソースでは WebM/Opus、OGG/Opus、MP4、WAV がブラウザに応じて選択されます。互換対象は multipart のファイル転送です。JSON の `input_audio` 送信は非対応です。
 
 API と音声デコードは合成音声および推論スタブで検証済みです。実モデルの認識精度、Open WebUI 実機、混在時の遅延は別途検証が必要です。同じモデル精度・音声・ハードウェア、ウォームアップ後の複数回計測を前提に、PCM WAV の CER 悪化なし、p50/p95 確定遅延・RTF・最大 RSS の増加10%以内（遅延差20 ms未満は許容）を測定目標とします。
 
@@ -103,6 +103,9 @@ API と音声デコードは合成音声および推論スタブで検証済み�
 | --- | --- | --- |
 | `STT_BIND_ADDRESS` | `127.0.0.1` | ホスト側の待受アドレス |
 | `STT_PORT` | `9090` | ホストに公開するポート |
+| `STT_API_KEY` | 未設定 | 任意の Bearer 認証。設定時は REST と WebSocket の接続開始に適用 |
+| `STT_MAX_WS_CONNECTIONS` | `16` | 旧 WebSocket と Realtime の合計同時接続上限 |
+| `STT_MAX_FILE_REQUESTS` | `4` | ファイル文字起こしの同時処理上限 |
 | `MODEL_PRECISION` | `int8` | `int8` / `fp32` / `int8-fp32` |
 | `NUM_THREADS` | `2` | 推論スレッド数 |
 | `VAD_THRESHOLD` | `0.5` | Silero VADしきい値 |
@@ -121,4 +124,4 @@ pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
-テストはWebSocket/HTTPの公開境界を通してREADY、完了応答、2接続の状態分離、不正PCMのエラー応答に加え、文字起こしAPIの各 `response_format`、WAVのmono/16 kHz変換、不正ファイルの拒否を確認します。実モデルの音声認識品質と長時間運転はローカルテストでは確認していません。運用前に実音声での認識と必要な運転時間を確認してください。
+テストはWebSocket/HTTPの公開境界を通して、旧 WebSocket の READY と確定応答、接続の状態分離、認証・上限、Realtime の確定イベント、ファイル文字起こしの各 `response_format`、対応形式のデコード、不正ファイルの拒否を確認します。実モデルの音声認識品質と長時間運転はローカルテストでは確認していません。運用前に実音声での認識と必要な運転時間を確認してください。
