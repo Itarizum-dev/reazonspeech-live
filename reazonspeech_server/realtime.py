@@ -9,6 +9,8 @@ from uuid import uuid4
 import numpy as np
 from aiohttp import WSMsgType, web
 
+from .vad import split_speech
+
 FORMAT = {"type": "audio/pcm", "rate": 24000}
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_TURN_BYTES = 30 * 24000 * 2
@@ -94,7 +96,7 @@ class _Session:
             "type": "transcription", "audio": {"input": config},
         })
 
-    async def finish(self, speech):
+    async def finish(self, speech, *, split=False):
         item = _id("item")
         await self.send("input_audio_buffer.committed", item_id=item, previous_item_id=self.previous)
         message = {
@@ -105,7 +107,17 @@ class _Session:
         await self.send("conversation.item.done", item=message, previous_item_id=self.previous)
         self.previous = item
         try:
-            transcript = (await self.runtime.transcribe(speech)).strip()
+            if split:
+                segments = await asyncio.to_thread(
+                    lambda: split_speech(self.runtime.create_segmenter(), speech)
+                )
+                chunks = (segment[0] for segment in segments)
+            else:
+                chunks = (speech,)
+            parts = []
+            for chunk in chunks:
+                parts.append((await self.runtime.transcribe(chunk)).strip())
+            transcript = "".join(parts)
         except Exception:
             await self.send(
                 TRANSCRIPT + "failed", item_id=item, content_index=0,
@@ -160,7 +172,7 @@ class _Session:
         elif self.buffer:
             samples = _pcm16(self.buffer)
             self.buffer.clear()
-            await self.finish(samples)
+            await self.finish(samples, split=True)
         else:
             raise InvalidEvent("audio", "No pending audio to commit")
 

@@ -12,13 +12,14 @@ from reazonspeech_server.app import create_app
 class FakeVAD:
     def __init__(self):
         self.pending = []
+        self.split_at = 4
 
     def accept(self, samples):
         self.pending.extend(samples)
         segments = []
-        while len(self.pending) >= 4:
-            segments.append((self.pending[:4], 0.0, 0.00025))
-            del self.pending[:4]
+        while len(self.pending) >= self.split_at:
+            segments.append((self.pending[:self.split_at], 0.0, self.split_at / 16000))
+            del self.pending[:self.split_at]
         return segments
 
     def flush(self):
@@ -30,9 +31,12 @@ class Runtime:
 
     def __init__(self):
         self.calls = []
+        self.split_at = 4
 
     def create_segmenter(self):
-        return FakeVAD()
+        vad = FakeVAD()
+        vad.split_at = self.split_at
+        return vad
 
     async def transcribe(self, samples):
         self.calls.append(np.array(samples))
@@ -76,7 +80,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         audio = base64.b64encode(np.asarray(samples, dtype="<i2").tobytes()).decode("ascii")
         await ws.send_json({"type": "input_audio_buffer.append", "audio": audio})
 
-    async def result(self, ws, previous=None, failed=False):
+    async def result(self, ws, previous=None, failed=False, transcript="日本語"):
         committed = await self.receive(ws, "input_audio_buffer.committed")
         self.assertEqual(committed["previous_item_id"], previous)
         for kind in ("conversation.item.added", "conversation.item.done"):
@@ -88,12 +92,13 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["content_index"], 0)
         self.assertEqual(event["item_id"], committed["item_id"])
         if not failed:
-            self.assertEqual(event["transcript"], "日本語")
+            self.assertEqual(event["transcript"], transcript)
             self.assertEqual(event["usage"]["type"], "duration")
         return event
 
     async def test_manual_commit_order_and_shared_model(self):
         ws = await self.connect()
+        self.runtime.split_at = 1600
         await self.append(ws, [16384] * 800)
         await self.append(ws, [16384] * 1600)
         await ws.send_json({"type": "input_audio_buffer.commit"})
@@ -105,6 +110,19 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         second = await self.result(ws, first["item_id"])
         self.assertNotEqual(first["item_id"], second["item_id"])
         np.testing.assert_array_equal(self.runtime.calls[1], [-1, -1])
+        await ws.close()
+
+    async def test_manual_commit_combines_speech_segments_in_one_item(self):
+        ws = await self.connect()
+        # Two completed internal segments plus one flushed tail. They are not
+        # independent Realtime turns when public turn detection is disabled.
+        await self.append(ws, [8192] * 15)
+        with patch.object(self.runtime, "transcribe", side_effect=[" 一 ", " 二 ", " 三 "]):
+            await ws.send_json({"type": "input_audio_buffer.commit"})
+            item = await self.result(ws, transcript="一二三")
+            self.assertAlmostEqual(item["usage"]["seconds"], 10 / 16000)
+        await ws.send_json({"type": "input_audio_buffer.commit"})
+        await self.receive(ws, "error")
         await ws.close()
 
     async def test_server_vad_multiple_turns_chunk_carry_and_trailing_flush(self):

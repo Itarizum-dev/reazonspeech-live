@@ -11,6 +11,7 @@ from .api_contract import add_model_routes, bearer_middleware, capacity_middlewa
 from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
 from .config import Settings
 from .realtime import realtime
+from .vad import split_speech
 
 logger = logging.getLogger(__name__)
 RUNTIME_KEY = web.AppKey("runtime")
@@ -91,10 +92,6 @@ async def websocket(request):
     finally:
         logger.info("stt.ws.disconnected")
     return socket
-
-
-def split_speech(segmenter, samples):
-    return segmenter.accept(samples) + segmenter.flush()
 
 
 FORM_FIELDS = frozenset({
