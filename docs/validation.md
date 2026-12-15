@@ -1,6 +1,6 @@
 # STT 互換性の検証
 
-2026年12月15日。旧版 `de4e5c7` と候補 `c0574c6` を Mac mini M4 の同じ環境で比較した。モデルは同一キャッシュの ReazonSpeech k2-v2 int8 / Silero VAD、CPU 2 スレッド。入力は macOS の Kyoko で作った日本語1件の合成音声のみ。OpenAI Python SDK 3.69.1 を localhost に向けた。実ユーザーの音声、OpenAIのサービス、外部の文字起こしサービスは使用していない。
+2026年12月15日。旧版 `de4e5c7` と候補 `c0574c6` を 同一の macOS arm64 環境で比較した。モデルは同一キャッシュの ReazonSpeech k2-v2 int8 / Silero VAD、CPU 2 スレッド。入力は macOS の Kyoko で作った日本語1件の合成音声のみ。OpenAI Python SDK 3.69.1 を localhost に向けた。実ユーザーの音声、OpenAIのサービス、外部の文字起こしサービスは使用していない。
 
 | 指標 | 旧版 | 候補 |
 | --- | ---: | ---: |
