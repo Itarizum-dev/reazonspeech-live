@@ -1,16 +1,21 @@
 import asyncio
-import io
 import json
 import logging
-import wave
+from math import isfinite
 
 import numpy as np
-from aiohttp import WSMsgType, web
+from aiohttp import BodyPartReader, WSMsgType, web
+from multidict import MultiDict
+
+from .api_contract import add_model_routes, bearer_middleware, capacity_middleware, openai_error
+from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
+from .config import Settings
+from .realtime import realtime
+from .vad import split_speech
 
 logger = logging.getLogger(__name__)
 RUNTIME_KEY = web.AppKey("runtime")
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
-WAV_SAMPLE_TYPES = {1: ("u1", 128, 128), 2: ("<i2", 0, 32768), 4: ("<i4", 0, 2**31)}
+WS_INIT_TIMEOUT_KEY = web.AppKey("ws_init_timeout_seconds", float)
 
 
 async def health(request):
@@ -23,7 +28,11 @@ async def websocket(request):
     await socket.prepare(request)
     uid = ""
     try:
-        first = await socket.receive()
+        try:
+            first = await socket.receive(timeout=request.app[WS_INIT_TIMEOUT_KEY])
+        except TimeoutError:
+            await socket.close(code=1008, message=b"initial configuration timed out")
+            return socket
         if first.type != WSMsgType.TEXT:
             await socket.send_json({"error": "initial JSON configuration is required"})
             await socket.close(code=1003, message=b"initial JSON required")
@@ -41,7 +50,7 @@ async def websocket(request):
             return socket
 
         segmenter = runtime.create_segmenter()
-        logger.info("client connected uid=%s", uid)
+        logger.info("stt.ws.connected")
         await socket.send_json(
             {"uid": uid, "message": "SERVER_READY", "backend": runtime.model_name}
         )
@@ -53,11 +62,11 @@ async def websocket(request):
                     continue
                 samples = np.frombuffer(message.data, dtype="<f4").astype(np.float32, copy=True)
                 for speech, start, end in segmenter.accept(samples):
-                    logger.info("speech detected uid=%s samples=%d", uid, len(speech))
+                    logger.info("stt.ws.speech samples=%d", len(speech))
                     try:
                         text = (await runtime.transcribe(speech)).strip()
                     except Exception:
-                        logger.exception("transcription failed uid=%s", uid)
+                        logger.error("stt.ws.transcription_failed")
                         await socket.send_json({"uid": uid, "error": "transcription failed"})
                         continue
                     if text:
@@ -74,56 +83,111 @@ async def websocket(request):
                                 ],
                             }
                         )
-                        logger.info("transcription completed uid=%s", uid)
+                        logger.info("stt.ws.transcription_completed")
             elif message.type == WSMsgType.ERROR:
-                logger.warning("websocket error uid=%s error=%s", uid, socket.exception())
+                logger.warning("stt.ws.transport_error")
                 break
     except (ConnectionError, asyncio.CancelledError):
         raise
     finally:
-        logger.info("client disconnected uid=%s", uid)
+        logger.info("stt.ws.disconnected")
     return socket
 
 
-def decode_wav(data):
-    try:
-        with wave.open(io.BytesIO(data)) as wav:
-            width, channels, rate = wav.getsampwidth(), wav.getnchannels(), wav.getframerate()
-            frames = wav.readframes(wav.getnframes())
-    except (wave.Error, EOFError) as error:
-        raise ValueError(f"unsupported audio file, PCM WAV is required: {error}") from error
-    if width not in WAV_SAMPLE_TYPES:
-        raise ValueError("only 8/16/32-bit PCM WAV is supported")
-    dtype, offset, scale = WAV_SAMPLE_TYPES[width]
-    samples = (np.frombuffer(frames, dtype=dtype).astype(np.float32) - offset) / scale
-    samples = samples.reshape(-1, channels).mean(axis=1)
-    if rate != 16000:
-        # ponytail: linear-interpolation resampling, swap in a polyphase resampler if accuracy suffers
-        samples = np.interp(np.arange(0, len(samples), rate / 16000), np.arange(len(samples)), samples)
-    return samples.astype(np.float32)
+FORM_FIELDS = frozenset({
+    "file", "model", "language", "prompt", "response_format", "stream", "temperature",
+    "timestamp_granularities[]", "timestamp_granularities", "chunking_strategy", "include[]", "include",
+})
 
 
-def split_speech(segmenter, samples):
-    return segmenter.accept(samples) + segmenter.flush()
+class InvalidForm(ValueError):
+    def __init__(self, message, param=None):
+        super().__init__(message)
+        self.param = param
 
 
-def openai_error(status, message):
-    return web.json_response(
-        {"error": {"message": message, "type": "invalid_request_error"}}, status=status
-    )
+async def read_audio_form(request):
+    if request.content_type != "multipart/form-data":
+        raise InvalidForm("multipart/form-data is required")
+    if (request.content_length or 0) > MAX_UPLOAD_BYTES:
+        raise AudioTooLong("multipart upload exceeds the maximum size")
+    reader = await request.multipart()
+    form = MultiDict()
+    upload = None
+    total = 0
+    parts = 0
+    async for part in reader:
+        parts += 1
+        if not isinstance(part, BodyPartReader) or parts > 16:
+            raise InvalidForm("invalid multipart part")
+        name = part.name
+        if name not in FORM_FIELDS:
+            raise InvalidForm("unsupported multipart field", name)
+        if (name == "file" and upload is not None) or (
+            name in form and name not in ("timestamp_granularities[]", "timestamp_granularities")
+        ):
+            raise InvalidForm("duplicate multipart field", name)
+        if part.headers.get("Content-Encoding", "identity").lower() != "identity" or (
+            part.headers.get("Content-Transfer-Encoding", "binary").lower() not in ("binary", "8bit")
+        ):
+            raise InvalidForm("encoded multipart parts are not supported", name)
+        data = bytearray()
+        while chunk := await part.read_chunk(65536):
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise AudioTooLong("multipart upload exceeds the maximum size")
+            if name != "file" and len(data) + len(chunk) > 4096:
+                raise InvalidForm("multipart field is too long", name)
+            data.extend(chunk)
+        if name == "file":
+            upload = data
+        else:
+            try:
+                form.add(name, data.decode("utf-8"))
+            except UnicodeError as error:
+                raise InvalidForm("multipart field must be UTF-8", name) from error
+    if upload is None:
+        raise InvalidForm("file is required", "file")
+    return form, upload
 
 
 async def transcriptions(request):
     runtime = request.app[RUNTIME_KEY]
-    form = await request.post()
-    upload = form.get("file")
-    if not isinstance(upload, web.FileField):
-        return openai_error(400, "file is required")
+    try:
+        form, upload = await read_audio_form(request)
+    except (AudioTooLong, web.HTTPRequestEntityTooLarge):
+        return openai_error(413, "multipart upload exceeds the maximum size")
+    except InvalidForm as error:
+        return openai_error(400, str(error), param=error.param)
+    except (ValueError, AssertionError):
+        return openai_error(400, "invalid multipart form")
+
     response_format = form.get("response_format", "json")
     if response_format not in ("json", "text", "verbose_json"):
         return openai_error(400, "response_format must be json, text or verbose_json")
+    if form.get("model", "") not in ("", runtime.model_name, "whisper-1"):
+        return openai_error(400, "model must be reazonspeech-k2-v2 or the whisper-1 compatibility alias")
+    if form.get("language", "") not in ("", "ja"):
+        return openai_error(400, "only Japanese (language=ja) is supported")
+    if form.get("prompt", "") != "":
+        return openai_error(400, "prompt is not supported")
+    if form.get("stream", "false") not in ("", "false"):
+        return openai_error(400, "streaming file transcription is not supported")
+    if form.get("temperature", "0") not in ("", "0", "0.0"):
+        return openai_error(400, "only the default temperature is supported")
+    timestamps = form.getall("timestamp_granularities[]", []) + form.getall("timestamp_granularities", [])
+    if timestamps and (timestamps != ["segment"] or response_format != "verbose_json"):
+        return openai_error(400, "only segment timestamps with verbose_json are supported")
+    if "chunking_strategy" in form or "include[]" in form or "include" in form:
+        return openai_error(400, "chunking_strategy and include are not supported")
     try:
-        samples = decode_wav(upload.file.read())
+        samples = await decode_audio(upload)
+    except AudioTooLong as error:
+        return openai_error(413, str(error))
+    except DecodeTimedOut as error:
+        return openai_error(504, str(error))
+    except DecoderUnavailable as error:
+        return openai_error(503, str(error))
     except ValueError as error:
         return openai_error(400, str(error))
 
@@ -132,14 +196,14 @@ async def transcriptions(request):
         try:
             text = (await runtime.transcribe(speech)).strip()
         except Exception:
-            logger.exception("transcription failed file=%s", upload.filename)
+            logger.warning("file transcription failed")
             return openai_error(500, "transcription failed")
         if text:
             segments.append(
                 {"id": len(segments), "start": round(start, 3), "end": round(end, 3), "text": text}
             )
     text = "".join(segment["text"] for segment in segments)
-    logger.info("file transcription completed file=%s segments=%d", upload.filename, len(segments))
+    logger.info("file transcription completed segments=%d", len(segments))
 
     if response_format == "text":
         return web.Response(text=text)
@@ -156,11 +220,30 @@ async def transcriptions(request):
     return web.json_response({"text": text})
 
 
-def create_app(runtime):
-    app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
+async def realtime_websocket(request):
+    return await realtime(request, request.app[RUNTIME_KEY])
+
+
+def create_app(
+    runtime,
+    *,
+    api_key="",
+    max_ws_connections=16,
+    max_file_requests=4,
+    file_timeout_seconds=Settings.file_timeout_seconds,
+    ws_init_timeout_seconds=Settings.ws_init_timeout_seconds,
+):
+    if not isfinite(ws_init_timeout_seconds) or ws_init_timeout_seconds <= 0:
+        raise ValueError("STT_WS_INIT_TIMEOUT_SECONDS must be finite and positive")
+    middlewares = [bearer_middleware(api_key)] if api_key else []
+    middlewares.append(capacity_middleware(max_ws_connections, max_file_requests, file_timeout_seconds))
+    app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=middlewares)
     app[RUNTIME_KEY] = runtime
+    app[WS_INIT_TIMEOUT_KEY] = ws_init_timeout_seconds
     app.router.add_get("/health", health)
+    add_model_routes(app, runtime.model_name)
     app.router.add_post("/v1/audio/transcriptions", transcriptions)
     app.router.add_get("/", websocket)
     app.router.add_get("/ws", websocket)
+    app.router.add_get("/v1/realtime", realtime_websocket)
     return app

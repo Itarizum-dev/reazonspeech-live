@@ -46,3 +46,7 @@ class SileroSegmenter:
             completed.append((audio, start, start + len(audio) / 16000))
             self.vad.pop()
         return completed
+
+
+def split_speech(segmenter, samples):
+    return segmenter.accept(samples) + segmenter.flush()
