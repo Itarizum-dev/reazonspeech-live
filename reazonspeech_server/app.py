@@ -1,16 +1,14 @@
 import asyncio
-import io
 import json
 import logging
-import wave
 
 import numpy as np
 from aiohttp import WSMsgType, web
 
+from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
+
 logger = logging.getLogger(__name__)
 RUNTIME_KEY = web.AppKey("runtime")
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
-WAV_SAMPLE_TYPES = {1: ("u1", 128, 128), 2: ("<i2", 0, 32768), 4: ("<i4", 0, 2**31)}
 
 
 async def health(request):
@@ -85,24 +83,6 @@ async def websocket(request):
     return socket
 
 
-def decode_wav(data):
-    try:
-        with wave.open(io.BytesIO(data)) as wav:
-            width, channels, rate = wav.getsampwidth(), wav.getnchannels(), wav.getframerate()
-            frames = wav.readframes(wav.getnframes())
-    except (wave.Error, EOFError) as error:
-        raise ValueError(f"unsupported audio file, PCM WAV is required: {error}") from error
-    if width not in WAV_SAMPLE_TYPES:
-        raise ValueError("only 8/16/32-bit PCM WAV is supported")
-    dtype, offset, scale = WAV_SAMPLE_TYPES[width]
-    samples = (np.frombuffer(frames, dtype=dtype).astype(np.float32) - offset) / scale
-    samples = samples.reshape(-1, channels).mean(axis=1)
-    if rate != 16000:
-        # ponytail: linear-interpolation resampling, swap in a polyphase resampler if accuracy suffers
-        samples = np.interp(np.arange(0, len(samples), rate / 16000), np.arange(len(samples)), samples)
-    return samples.astype(np.float32)
-
-
 def split_speech(segmenter, samples):
     return segmenter.accept(samples) + segmenter.flush()
 
@@ -115,15 +95,41 @@ def openai_error(status, message):
 
 async def transcriptions(request):
     runtime = request.app[RUNTIME_KEY]
-    form = await request.post()
+    try:
+        form = await request.post()
+    except web.HTTPRequestEntityTooLarge:
+        return openai_error(413, "audio file exceeds the maximum upload size")
+    except (ValueError, AssertionError):
+        return openai_error(400, "invalid multipart form")
     upload = form.get("file")
     if not isinstance(upload, web.FileField):
         return openai_error(400, "file is required")
     response_format = form.get("response_format", "json")
     if response_format not in ("json", "text", "verbose_json"):
         return openai_error(400, "response_format must be json, text or verbose_json")
+    if form.get("model", "") not in ("", runtime.model_name, "whisper-1"):
+        return openai_error(400, "model must be reazonspeech-k2-v2 or the whisper-1 compatibility alias")
+    if form.get("language", "") not in ("", "ja"):
+        return openai_error(400, "only Japanese (language=ja) is supported")
+    if form.get("prompt", "") != "":
+        return openai_error(400, "prompt is not supported")
+    if form.get("stream", "false") not in ("", "false"):
+        return openai_error(400, "streaming file transcription is not supported")
+    if form.get("temperature", "0") not in ("", "0", "0.0"):
+        return openai_error(400, "only the default temperature is supported")
+    timestamps = form.getall("timestamp_granularities[]", []) + form.getall("timestamp_granularities", [])
+    if timestamps and (timestamps != ["segment"] or response_format != "verbose_json"):
+        return openai_error(400, "only segment timestamps with verbose_json are supported")
+    if "chunking_strategy" in form or "include[]" in form or "include" in form:
+        return openai_error(400, "chunking_strategy and include are not supported")
     try:
-        samples = decode_wav(upload.file.read())
+        samples = await decode_audio(await asyncio.to_thread(upload.file.read, MAX_UPLOAD_BYTES + 1))
+    except AudioTooLong as error:
+        return openai_error(413, str(error))
+    except DecodeTimedOut as error:
+        return openai_error(504, str(error))
+    except DecoderUnavailable as error:
+        return openai_error(503, str(error))
     except ValueError as error:
         return openai_error(400, str(error))
 
@@ -132,14 +138,14 @@ async def transcriptions(request):
         try:
             text = (await runtime.transcribe(speech)).strip()
         except Exception:
-            logger.exception("transcription failed file=%s", upload.filename)
+            logger.exception("file transcription failed")
             return openai_error(500, "transcription failed")
         if text:
             segments.append(
                 {"id": len(segments), "start": round(start, 3), "end": round(end, 3), "text": text}
             )
     text = "".join(segment["text"] for segment in segments)
-    logger.info("file transcription completed file=%s segments=%d", upload.filename, len(segments))
+    logger.info("file transcription completed segments=%d", len(segments))
 
     if response_format == "text":
         return web.Response(text=text)

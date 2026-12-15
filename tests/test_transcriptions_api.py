@@ -1,6 +1,11 @@
 import io
+import shutil
+import subprocess
+import tempfile
 import unittest
 import wave
+from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 import numpy as np
@@ -84,6 +89,78 @@ class TranscriptionsApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post(wav_bytes(stereo_8k, rate=8000, channels=2), response_format="text")
 
         self.assertEqual(await response.text(), "ことば4ことば15996")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for encoded media fixtures")
+    async def test_real_encoded_uploads_use_media_bytes_not_filename(self):
+        audio = wav_bytes(np.resize([0, 8192, 0, -8192], 16000))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source = path / "source.wav"
+            source.write_bytes(audio)
+            for extension, codec in [
+                ("webm", "libopus"), ("mp3", "libmp3lame"), ("m4a", "aac"),
+                ("mp4", "aac"), ("ogg", "libopus"), ("flac", "flac"),
+            ]:
+                with self.subTest(extension=extension):
+                    encoded = path / f"audio.{extension}"
+                    subprocess.run(
+                        ["ffmpeg", "-v", "error", "-i", str(source), "-c:a", codec, str(encoded)],
+                        check=True, timeout=10,
+                    )
+                    # Deliberately mislabeled WAV by the post() helper.
+                    response = await self.post(encoded.read_bytes(), response_format="verbose_json")
+                    self.assertEqual(response.status, 200, await response.text())
+                    result = await response.json()
+                    self.assertTrue(result["text"].startswith("ことば"))
+                    self.assertAlmostEqual(result["duration"], 1.0, delta=0.08)
+
+    async def test_browser_style_chunked_multipart_upload(self):
+        audio = wav_bytes([8192] * 10)
+        payload = (
+            b"--speech\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+            b"reazonspeech-k2-v2\r\n--speech\r\n"
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"mic.wav\"\r\n"
+            b"Content-Type: audio/wav\r\n\r\n" + audio + b"\r\n--speech--\r\n"
+        )
+
+        async def chunks():
+            for offset in range(0, len(payload), 13):
+                yield payload[offset:offset + 13]
+
+        response = await self.client.post(
+            "/v1/audio/transcriptions", data=chunks(),
+            headers={"Content-Type": "multipart/form-data; boundary=speech"},
+        )
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual(await response.json(), {"text": "ことば4ことば6"})
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for timeout test")
+    async def test_decode_timeout_has_json_error(self):
+        with patch("reazonspeech_server.audio.DECODE_TIMEOUT_SECONDS", 0):
+            response = await self.post(b"ID3 timed out")
+        self.assertEqual(response.status, 504)
+        self.assertIn("timed out", (await response.json())["error"]["message"])
+
+    async def test_supported_and_unsupported_options(self):
+        audio = wav_bytes([0] * 10)
+        response = await self.post(audio, language="ja", response_format="verbose_json",
+                                   **{"timestamp_granularities[]": "segment"})
+        self.assertEqual(response.status, 200)
+        for options in ({"language": "en"}, {"prompt": "hint"}, {"stream": "true"},
+                        {"timestamp_granularities[]": "word"}, {"temperature": "0.2"}):
+            with self.subTest(options=options):
+                response = await self.post(audio, **options)
+                self.assertEqual(response.status, 400)
+                self.assertIn("error", await response.json())
+
+    async def test_empty_truncated_and_long_pcm_are_rejected(self):
+        for audio in (b"", wav_bytes([0] * 10)[:-1]):
+            response = await self.post(audio)
+            self.assertEqual(response.status, 400)
+        with patch("reazonspeech_server.audio.MAX_AUDIO_SECONDS", 1):
+            response = await self.post(wav_bytes([0] * 16001))
+        self.assertEqual(response.status, 413)
+        self.assertEqual(self.runtime.seen, [])
 
     async def test_rejects_non_wav_and_missing_file(self):
         response = await self.post(b"ID3 not a wav")

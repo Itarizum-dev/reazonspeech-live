@@ -67,10 +67,31 @@ curl http://127.0.0.1:9090/v1/audio/transcriptions \
   -F file=@sample.wav -F model=reazonspeech-k2-v2 -F response_format=json
 ```
 
-- 入力は8/16/32-bit PCMのWAVのみ（最大25 MB）。チャンネル数とサンプルレートは問わず、mono / 16 kHzへ変換します。mp3などは事前に `ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav` で変換してください。
-- `response_format` は `json`（既定、`{"text": ...}`）/ `text` / `verbose_json`（`segments` と `duration` 付き）に対応します。
-- `model`、`language`、`prompt` などの他のパラメータは受け付けますが無視します。
-- WebSocketと同じSilero VADで発話を区切り、各発話を認識して連結します。
+| 項目 | 対応 |
+| --- | --- |
+| ファイル | 8/16/32-bit PCM WAV、WebM/Opus、MP3（MPEG audio）、M4A/AAC、MP4（音声トラック）、OGG、FLAC |
+| 内部音声 | 16 kHz / mono / float32。PCM WAV は従来と同じ経路、その他は FFmpeg で正規化 |
+| 形式 | `json`（既定、`{"text": …}`）、`text`、`verbose_json`（発話区間と秒単位の時刻） |
+| モデル | `reazonspeech-k2-v2`。旧クライアントの `whisper-1` は同じ日本語モデルへの互換エイリアスで、Whisper は起動しません |
+| オプション | 言語は未指定または `ja`、時刻指定は `verbose_json` + `timestamp_granularities[]=segment` のみ。空でない prompt、非既定 temperature、stream=true、SRT/VTT、単語時刻、話者分離は未対応 |
+| 制限 | アップロード最大 25 MiB、デコード後30分、FFmpeg デコード処理45秒。過大入力は 413、空・破損・非対応ファイルや無効なパラメータは 400、デコード時間超過は 504 |
+
+WebSocket と同じ Silero VAD で区間を検出し、同じモデルインスタンスで認識します。`/` と `/ws` の PCM とイベント仕様は変わりません。FFmpeg は Docker イメージに同梱します。コンテナを使わず WAV 以外をデコードする場合は、システムの FFmpeg を PATH に入れてください。FFmpeg は [LGPL/GPL の条件](https://ffmpeg.org/legal.html)がビルドオプションで変わるため、再配布時は使用するパッケージのライセンスを確認してください。
+
+### OpenAI Python SDK / Open WebUI
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:9090/v1", api_key="local")
+with open("sample.m4a", "rb") as audio:
+    result = client.audio.transcriptions.create(model="reazonspeech-k2-v2", file=audio)
+print(result.text)
+```
+
+Open WebUI は **STT Engine: OpenAI**、**API Base URL: http://<server>:9090/v1**、**Model: reazonspeech-k2-v2** を設定します。Open WebUI がコンテナ内で動く場合、`127.0.0.1` はそのコンテナ自身なので、STT に達するコンテナ名またはホストのアドレスを指定します。v0.14.0 のマイク録音ソースでは WebM/Opus、OGG/Opus、MP4、WAV がブラウザに応じて選択されます。互換対象は multipart のファイル転送です。JSON の `input_audio` 送信は非対応です。
+
+API と音声デコードは合成音声および推論スタブで検証済みです。実モデルの認識精度、Open WebUI 実機、混在時の遅延は別途検証が必要です。同じモデル精度・音声・ハードウェア、ウォームアップ後の複数回計測を前提に、PCM WAV の CER 悪化なし、p50/p95 確定遅延・RTF・最大 RSS の増加10%以内（遅延差20 ms未満は許容）を測定目標とします。
 
 ## 設定
 
