@@ -6,6 +6,7 @@ import numpy as np
 from aiohttp import BodyPartReader, WSMsgType, web
 from multidict import MultiDict
 
+from .api_contract import add_model_routes, bearer_middleware, capacity_middleware, openai_error
 from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ async def websocket(request):
             return socket
 
         segmenter = runtime.create_segmenter()
-        logger.info("client connected uid=%s", uid)
+        logger.info("stt.ws.connected")
         await socket.send_json(
             {"uid": uid, "message": "SERVER_READY", "backend": runtime.model_name}
         )
@@ -52,11 +53,11 @@ async def websocket(request):
                     continue
                 samples = np.frombuffer(message.data, dtype="<f4").astype(np.float32, copy=True)
                 for speech, start, end in segmenter.accept(samples):
-                    logger.info("speech detected uid=%s samples=%d", uid, len(speech))
+                    logger.info("stt.ws.speech samples=%d", len(speech))
                     try:
                         text = (await runtime.transcribe(speech)).strip()
                     except Exception:
-                        logger.exception("transcription failed uid=%s", uid)
+                        logger.error("stt.ws.transcription_failed")
                         await socket.send_json({"uid": uid, "error": "transcription failed"})
                         continue
                     if text:
@@ -73,14 +74,14 @@ async def websocket(request):
                                 ],
                             }
                         )
-                        logger.info("transcription completed uid=%s", uid)
+                        logger.info("stt.ws.transcription_completed")
             elif message.type == WSMsgType.ERROR:
-                logger.warning("websocket error uid=%s error=%s", uid, socket.exception())
+                logger.warning("stt.ws.transport_error")
                 break
     except (ConnectionError, asyncio.CancelledError):
         raise
     finally:
-        logger.info("client disconnected uid=%s", uid)
+        logger.info("stt.ws.disconnected")
     return socket
 
 
@@ -98,13 +99,6 @@ class InvalidForm(ValueError):
     def __init__(self, message, param=None):
         super().__init__(message)
         self.param = param
-
-
-def openai_error(status, message, *, param=None):
-    error = {"message": message, "type": "invalid_request_error"}
-    if param is not None:
-        error["param"] = param
-    return web.json_response({"error": error}, status=status)
 
 
 async def read_audio_form(request):
@@ -221,10 +215,13 @@ async def transcriptions(request):
     return web.json_response({"text": text})
 
 
-def create_app(runtime):
-    app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
+def create_app(runtime, *, api_key="", max_ws_connections=16, max_file_requests=4):
+    middlewares = [bearer_middleware(api_key)] if api_key else []
+    middlewares.append(capacity_middleware(max_ws_connections, max_file_requests))
+    app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=middlewares)
     app[RUNTIME_KEY] = runtime
     app.router.add_get("/health", health)
+    add_model_routes(app, runtime.model_name)
     app.router.add_post("/v1/audio/transcriptions", transcriptions)
     app.router.add_get("/", websocket)
     app.router.add_get("/ws", websocket)

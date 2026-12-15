@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
+
+from .api_contract import validate_api_key
 
 
 @dataclass(frozen=True)
@@ -13,6 +15,9 @@ class Settings:
     vad_model: str = "/models/silero_vad.onnx"
     model_precision: str = "int8"
     num_threads: int = 2
+    api_key: str = field(default="", repr=False)
+    max_ws_connections: int = 16
+    max_file_requests: int = 4
 
     @classmethod
     def from_env(cls):
@@ -26,11 +31,17 @@ class Settings:
             vad_model=os.getenv("VAD_MODEL", cls.vad_model),
             model_precision=os.getenv("MODEL_PRECISION", cls.model_precision),
             num_threads=int(os.getenv("NUM_THREADS", cls.num_threads)),
+            api_key=os.getenv("STT_API_KEY", ""),
+            max_ws_connections=int(os.getenv("STT_MAX_WS_CONNECTIONS", cls.max_ws_connections)),
+            max_file_requests=int(os.getenv("STT_MAX_FILE_REQUESTS", cls.max_file_requests)),
         )
         settings.validate()
         return settings
 
     def validate(self):
+        validate_api_key(self.api_key)
+        if self.max_ws_connections < 1 or self.max_file_requests < 1:
+            raise ValueError("STT capacity limits must be positive")
         if not 0.0 < self.vad_threshold < 1.0:
             raise ValueError("VAD_THRESHOLD must be between 0 and 1")
         if self.vad_min_speech_ms < 0 or self.vad_min_silence_ms < 0:
