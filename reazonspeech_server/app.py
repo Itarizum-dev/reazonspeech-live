@@ -8,6 +8,7 @@ from multidict import MultiDict
 
 from .api_contract import add_model_routes, bearer_middleware, capacity_middleware, openai_error
 from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
+from .realtime import realtime
 
 logger = logging.getLogger(__name__)
 RUNTIME_KEY = web.AppKey("runtime")
@@ -215,6 +216,10 @@ async def transcriptions(request):
     return web.json_response({"text": text})
 
 
+async def realtime_websocket(request):
+    return await realtime(request, request.app[RUNTIME_KEY])
+
+
 def create_app(runtime, *, api_key="", max_ws_connections=16, max_file_requests=4):
     middlewares = [bearer_middleware(api_key)] if api_key else []
     middlewares.append(capacity_middleware(max_ws_connections, max_file_requests))
@@ -225,4 +230,5 @@ def create_app(runtime, *, api_key="", max_ws_connections=16, max_file_requests=
     app.router.add_post("/v1/audio/transcriptions", transcriptions)
     app.router.add_get("/", websocket)
     app.router.add_get("/ws", websocket)
+    app.router.add_get("/v1/realtime", realtime_websocket)
     return app

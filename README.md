@@ -2,6 +2,8 @@
 
 `reazon-research/reazonspeech-k2-v2` を使って、16 kHz / mono / little-endian float32 PCM を発話単位で認識するWebSocket STTサーバーです。接続時に `SERVER_READY`、発話の認識後に `completed: true` のセグメントを返します。
 
+新規クライアント向けに [Realtime 文字起こし WebSocket の対応範囲と例](docs/realtime.md) も参照してください。既存の `/` と `/ws` は移行不要です。
+
 ## 利用モデルと出典
 
 音声の文字起こしには、Reazon Human Interaction Lab の [ReazonSpeech プロジェクト](https://research.reazon.jp/projects/ReazonSpeech/index.html)で公開されている日本語音声認識モデル [reazonspeech-k2-v2](https://huggingface.co/reazon-research/reazonspeech-k2-v2) を使用しています。起動手順で取得する ONNX ファイルがこのモデルの本体です。発話区間の検出には、別のモデルである Silero VAD を使用します。
