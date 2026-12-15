@@ -114,6 +114,22 @@ class TranscriptionsApiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(result["text"].startswith("ことば"))
                     self.assertAlmostEqual(result["duration"], 1.0, delta=0.08)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required for M4A seek test")
+    async def test_m4a_media_followed_by_large_offset_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            encoded = Path(temp) / "trailing.m4a"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                 "anoisesrc=d=8:c=pink:r=48000:a=0.2", "-ac", "2",
+                 "-c:a", "aac", "-b:a", "256k", str(encoded)],
+                check=True, timeout=10,
+            )
+            data = encoded.read_bytes()
+        self.assertGreater(data.rfind(b"moov"), 65536)
+        response = await self.post(data, response_format="verbose_json")
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertAlmostEqual((await response.json())["duration"], 8.0, delta=0.1)
+
     async def test_browser_style_chunked_multipart_upload(self):
         audio = wav_bytes([8192] * 10)
         payload = (

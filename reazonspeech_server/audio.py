@@ -61,7 +61,7 @@ async def _decode_compressed(data):
         executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
         "-protocol_whitelist", "pipe,cache", "-format_whitelist", DEMUXERS,
         # Seek within a bounded uploaded stream, including MP4 with trailing metadata.
-        "-i", "cache:pipe:0", "-map", "0:a:0", "-threads", "1", "-ac", "1",
+        "-read_ahead_limit", str(MAX_UPLOAD_BYTES), "-i", "cache:pipe:0", "-map", "0:a:0", "-threads", "1", "-ac", "1",
         "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
