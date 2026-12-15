@@ -197,7 +197,7 @@ async def transcriptions(request):
         try:
             text = (await runtime.transcribe(speech)).strip()
         except Exception:
-            logger.exception("file transcription failed")
+            logger.warning("file transcription failed")
             return openai_error(500, "transcription failed")
         if text:
             segments.append(
