@@ -1,6 +1,8 @@
 """Shared OpenAI-compatible API metadata and optional transport authentication."""
+import asyncio
 import hmac
 import logging
+from math import isfinite
 import re
 
 from aiohttp import web
@@ -66,10 +68,12 @@ def bearer_middleware(key):
     return require_bearer
 
 
-def capacity_middleware(max_ws_connections, max_file_requests):
+def capacity_middleware(max_ws_connections, max_file_requests, file_timeout_seconds):
     """Admit bounded HTTP work and upgrade sessions without an unbounded queue."""
     if max_ws_connections < 1 or max_file_requests < 1:
         raise ValueError("STT capacity limits must be positive")
+    if not isfinite(file_timeout_seconds) or file_timeout_seconds <= 0:
+        raise ValueError("STT_FILE_TIMEOUT_SECONDS must be finite and positive")
     limits = {"ws": max_ws_connections, "file": max_file_requests}
     active = {"ws": 0, "file": 0}
 
@@ -90,7 +94,22 @@ def capacity_middleware(max_ws_connections, max_file_requests):
         active[kind] += 1
         logger.info("stt.capacity.admitted transport=%s active=%d", kind, active[kind])
         try:
-            return await handler(request)
+            if kind != "file":
+                return await handler(request)
+            deadline = asyncio.timeout(file_timeout_seconds)
+            try:
+                async with deadline:
+                    return await handler(request)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                logger.warning("stt.file.timeout")
+                response = openai_error(
+                    504, "File transcription exceeded the time limit", code="request_timeout"
+                )
+                # The upload body may be only partly read. Do not reuse its connection.
+                response.force_close()
+                return response
         finally:
             active[kind] -= 1
             logger.info("stt.capacity.released transport=%s active=%d", kind, active[kind])

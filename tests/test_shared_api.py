@@ -153,3 +153,29 @@ class SharedApiTests(unittest.IsolatedAsyncioTestCase):
                 await response.read()
             response = await client.post("/v1/audio/transcriptions", data=audio_form())
             self.assertEqual(response.status, 200)
+
+    async def test_file_deadline_returns_504_and_releases_slot(self):
+        runtime = FakeRuntime(gate=True)
+        app = create_app(runtime, max_file_requests=1, file_timeout_seconds=0.1)
+        async with TestClient(TestServer(app)) as client:
+            future = asyncio.create_task(client.post("/v1/audio/transcriptions", data=audio_form()))
+            await asyncio.wait_for(runtime.started.wait(), timeout=3)
+            async with await asyncio.wait_for(future, timeout=3) as response:
+                self.assertEqual(response.status, 504)
+                self.assertEqual(response.headers.get("Connection"), "close")
+                error = (await response.json())["error"]
+                self.assertEqual(error["code"], "request_timeout")
+            runtime.release.set()
+            async with await client.post("/v1/audio/transcriptions", data=audio_form()) as response:
+                self.assertEqual(response.status, 200)
+
+    async def test_legacy_init_deadline_closes_and_releases_ws_slot(self):
+        app = create_app(FakeRuntime(), max_ws_connections=1, ws_init_timeout_seconds=0.1)
+        async with TestClient(TestServer(app)) as client:
+            async with client.ws_connect("/ws") as abandoned:
+                closed = await asyncio.wait_for(abandoned.receive(), timeout=3)
+                self.assertEqual(closed.type, aiohttp.WSMsgType.CLOSE)
+                self.assertEqual(closed.data, 1008)
+            async with client.ws_connect("/") as ws:
+                await ws.send_json({"uid": "fixture"})
+                self.assertEqual((await ws.receive_json())["message"], "SERVER_READY")

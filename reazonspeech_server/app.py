@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from math import isfinite
 
 import numpy as np
 from aiohttp import BodyPartReader, WSMsgType, web
@@ -8,10 +9,12 @@ from multidict import MultiDict
 
 from .api_contract import add_model_routes, bearer_middleware, capacity_middleware, openai_error
 from .audio import AudioTooLong, DecoderUnavailable, DecodeTimedOut, MAX_UPLOAD_BYTES, decode_audio
+from .config import Settings
 from .realtime import realtime
 
 logger = logging.getLogger(__name__)
 RUNTIME_KEY = web.AppKey("runtime")
+WS_INIT_TIMEOUT_KEY = web.AppKey("ws_init_timeout_seconds", float)
 
 
 async def health(request):
@@ -24,7 +27,11 @@ async def websocket(request):
     await socket.prepare(request)
     uid = ""
     try:
-        first = await socket.receive()
+        try:
+            first = await socket.receive(timeout=request.app[WS_INIT_TIMEOUT_KEY])
+        except TimeoutError:
+            await socket.close(code=1008, message=b"initial configuration timed out")
+            return socket
         if first.type != WSMsgType.TEXT:
             await socket.send_json({"error": "initial JSON configuration is required"})
             await socket.close(code=1003, message=b"initial JSON required")
@@ -220,11 +227,22 @@ async def realtime_websocket(request):
     return await realtime(request, request.app[RUNTIME_KEY])
 
 
-def create_app(runtime, *, api_key="", max_ws_connections=16, max_file_requests=4):
+def create_app(
+    runtime,
+    *,
+    api_key="",
+    max_ws_connections=16,
+    max_file_requests=4,
+    file_timeout_seconds=Settings.file_timeout_seconds,
+    ws_init_timeout_seconds=Settings.ws_init_timeout_seconds,
+):
+    if not isfinite(ws_init_timeout_seconds) or ws_init_timeout_seconds <= 0:
+        raise ValueError("STT_WS_INIT_TIMEOUT_SECONDS must be finite and positive")
     middlewares = [bearer_middleware(api_key)] if api_key else []
-    middlewares.append(capacity_middleware(max_ws_connections, max_file_requests))
+    middlewares.append(capacity_middleware(max_ws_connections, max_file_requests, file_timeout_seconds))
     app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=middlewares)
     app[RUNTIME_KEY] = runtime
+    app[WS_INIT_TIMEOUT_KEY] = ws_init_timeout_seconds
     app.router.add_get("/health", health)
     add_model_routes(app, runtime.model_name)
     app.router.add_post("/v1/audio/transcriptions", transcriptions)

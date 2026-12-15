@@ -20,6 +20,8 @@ def main():
         api_key=settings.api_key,
         max_ws_connections=settings.max_ws_connections,
         max_file_requests=settings.max_file_requests,
+        file_timeout_seconds=settings.file_timeout_seconds,
+        ws_init_timeout_seconds=settings.ws_init_timeout_seconds,
     )
     web.run_app(app, host=settings.host, port=settings.port, access_log=None)
 

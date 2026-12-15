@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import os
+from math import isfinite
 
 from .api_contract import validate_api_key
 
@@ -18,6 +19,8 @@ class Settings:
     api_key: str = field(default="", repr=False)
     max_ws_connections: int = 16
     max_file_requests: int = 4
+    file_timeout_seconds: float = 180
+    ws_init_timeout_seconds: float = 30
 
     @classmethod
     def from_env(cls):
@@ -34,6 +37,8 @@ class Settings:
             api_key=os.getenv("STT_API_KEY", ""),
             max_ws_connections=int(os.getenv("STT_MAX_WS_CONNECTIONS", cls.max_ws_connections)),
             max_file_requests=int(os.getenv("STT_MAX_FILE_REQUESTS", cls.max_file_requests)),
+            file_timeout_seconds=float(os.getenv("STT_FILE_TIMEOUT_SECONDS", cls.file_timeout_seconds)),
+            ws_init_timeout_seconds=float(os.getenv("STT_WS_INIT_TIMEOUT_SECONDS", cls.ws_init_timeout_seconds)),
         )
         settings.validate()
         return settings
@@ -42,6 +47,12 @@ class Settings:
         validate_api_key(self.api_key)
         if self.max_ws_connections < 1 or self.max_file_requests < 1:
             raise ValueError("STT capacity limits must be positive")
+        for name, value in (
+            ("STT_FILE_TIMEOUT_SECONDS", self.file_timeout_seconds),
+            ("STT_WS_INIT_TIMEOUT_SECONDS", self.ws_init_timeout_seconds),
+        ):
+            if not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
         if not 0.0 < self.vad_threshold < 1.0:
             raise ValueError("VAD_THRESHOLD must be between 0 and 1")
         if self.vad_min_speech_ms < 0 or self.vad_min_silence_ms < 0:
