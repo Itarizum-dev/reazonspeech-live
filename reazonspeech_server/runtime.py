@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from time import perf_counter
 
 import numpy as np
 
@@ -29,6 +30,7 @@ class ReazonRuntime:
         self.recognizer = recognizer
         self.sherpa_onnx = sherpa_onnx
         self.inference_lock = asyncio.Lock()
+        self._inference_task = None
 
     @classmethod
     def load(cls, settings):
@@ -62,8 +64,39 @@ class ReazonRuntime:
         return SileroSegmenter(self.settings, self.sherpa_onnx)
 
     async def transcribe(self, samples):
-        async with self.inference_lock:
-            return await asyncio.to_thread(self._transcribe, samples)
+        waiting_since = perf_counter()
+        await self.inference_lock.acquire()
+        started = perf_counter()
+        try:
+            work = asyncio.create_task(asyncio.to_thread(self._transcribe, samples))
+        except BaseException:
+            self.inference_lock.release()
+            raise
+        self._inference_task = work
+
+        def finished(task):
+            self._inference_task = None
+            self.inference_lock.release()
+            elapsed = perf_counter() - started
+            audio_seconds = len(samples) / 16000
+            if task.cancelled():
+                status = "cancelled"
+            elif task.exception() is not None:
+                status = "error"
+            else:
+                status = "ok"
+            logger.info(
+                "stt.inference status=%s queue_ms=%.1f processing_ms=%.1f rtf=%.3f",
+                status,
+                (started - waiting_since) * 1000,
+                elapsed * 1000,
+                elapsed / audio_seconds if audio_seconds else 0.0,
+            )
+
+        # Cancelling an awaiting REST/WS request cannot stop a native ASR thread.
+        # Its completion, rather than the request's lifetime, owns the lock.
+        work.add_done_callback(finished)
+        return await asyncio.shield(work)
 
     def _transcribe(self, samples):
         # The transducer drops or garbles speech that starts or ends without surrounding silence.
