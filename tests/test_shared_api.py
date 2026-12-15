@@ -179,3 +179,32 @@ class SharedApiTests(unittest.IsolatedAsyncioTestCase):
             async with client.ws_connect("/") as ws:
                 await ws.send_json({"uid": "fixture"})
                 self.assertEqual((await ws.receive_json())["message"], "SERVER_READY")
+
+    async def test_realtime_and_legacy_share_authenticated_connection_limit(self):
+        app = create_app(FakeRuntime(), api_key="test-secret", max_ws_connections=1)
+        auth = {"Authorization": "Bearer test-secret"}
+        realtime = "/v1/realtime?intent=transcription"
+        async with TestClient(TestServer(app)) as client:
+            for path in ("/", "/ws", realtime):
+                for headers in ({}, {"Authorization": "Bearer wrong"}):
+                    with self.subTest(path=path, authenticated=bool(headers)):
+                        with self.assertRaises(aiohttp.WSServerHandshakeError) as failure:
+                            await client.ws_connect(path, headers=headers)
+                        self.assertEqual(failure.exception.status, 401)
+            async with client.ws_connect("/ws", headers=auth) as legacy:
+                await legacy.send_json({"uid": "fixture"})
+                self.assertEqual((await legacy.receive_json())["message"], "SERVER_READY")
+                with self.assertRaises(aiohttp.WSServerHandshakeError) as failure:
+                    await client.ws_connect(realtime, headers=auth)
+                self.assertEqual(failure.exception.status, 429)
+                self.assertEqual(failure.exception.headers["Retry-After"], "1")
+                async with client.post("/v1/audio/transcriptions", headers=auth, data=audio_form()) as response:
+                    self.assertEqual(response.status, 200)
+            async with client.ws_connect(realtime, headers=auth) as current:
+                self.assertEqual((await current.receive_json())["type"], "session.created")
+                with self.assertRaises(aiohttp.WSServerHandshakeError) as failure:
+                    await client.ws_connect("/", headers=auth)
+                self.assertEqual(failure.exception.status, 429)
+            async with client.ws_connect("/", headers=auth) as reopened:
+                await reopened.send_json({"uid": "fixture"})
+                self.assertEqual((await reopened.receive_json())["message"], "SERVER_READY")
