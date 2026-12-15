@@ -93,7 +93,7 @@ print(result.text)
 
 Open WebUI は **STT Engine: OpenAI**、**Request Format: multipart**、**API Base URL: http://<server>:9090/v1**、**Model: reazonspeech-k2-v2** を設定します。認証を有効にした場合は Open WebUI のサーバー側 STT 設定に専用キーを指定します。Open WebUI がコンテナ内で動く場合、`127.0.0.1` はそのコンテナ自身なので、STT に達するコンテナ名またはホストのアドレスを指定します。v0.14.0 のマイク録音ソースでは WebM/Opus、OGG/Opus、MP4、WAV がブラウザに応じて選択されます。互換対象は multipart のファイル転送です。JSON の `input_audio` 送信は非対応です。
 
-API と音声デコードは合成音声および推論スタブで検証済みです。実モデルの認識精度、Open WebUI 実機、混在時の遅延は別途検証が必要です。同じモデル精度・音声・ハードウェア、ウォームアップ後の複数回計測を前提に、PCM WAV の CER 悪化なし、p50/p95 確定遅延・RTF・最大 RSS の増加10%以内（遅延差20 ms未満は許容）を測定目標とします。
+[互換性・性能の検証結果](docs/validation.md)には、同一モデルの旧版／候補比較と、Open WebUI v0.14.0-slim のバックエンドでの4形式の結果を掲載しています。ブラウザの実マイクや長時間・多数同時接続は未検証です。
 
 ## 設定
 
@@ -124,4 +124,4 @@ pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
-テストはWebSocket/HTTPの公開境界を通して、旧 WebSocket の READY と確定応答、接続の状態分離、認証・上限、Realtime の確定イベント、ファイル文字起こしの各 `response_format`、対応形式のデコード、不正ファイルの拒否を確認します。実モデルの音声認識品質と長時間運転はローカルテストでは確認していません。運用前に実音声での認識と必要な運転時間を確認してください。
+テストはWebSocket/HTTPの公開境界を通して、旧 WebSocket の READY と確定応答、接続の状態分離、認証・上限、Realtime の確定イベント、ファイル文字起こしの各 `response_format`、対応形式のデコード、不正ファイルの拒否を確認します。自動回帰試験は疑似認識器を使用します。実モデルによる合成音声での確認範囲は [互換性・性能の検証結果](docs/validation.md) を参照してください。
