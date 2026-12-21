@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from threading import get_ident
 from unittest.mock import patch
 
 import aiohttp
@@ -12,6 +13,7 @@ import numpy as np
 from aiohttp.test_utils import TestClient, TestServer
 
 from reazonspeech_server.app import create_app
+from reazonspeech_server.vad import split_speech
 
 
 class FakeSegmenter:
@@ -56,10 +58,10 @@ class TranscriptionsApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
 
-    async def post(self, audio, **fields):
+    async def post(self, audio, *, model="whisper-1", **fields):
         form = aiohttp.FormData()
         form.add_field("file", audio, filename="a.wav", content_type="audio/wav")
-        form.add_field("model", "whisper-1")
+        form.add_field("model", model)
         for key, value in fields.items():
             form.add_field(key, value)
         return await self.client.post("/v1/audio/transcriptions", data=form)
@@ -175,12 +177,69 @@ class TranscriptionsApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post(audio, language="ja", response_format="verbose_json",
                                    **{"timestamp_granularities[]": "segment"})
         self.assertEqual(response.status, 200)
-        for options in ({"language": "en"}, {"prompt": "hint"}, {"stream": "true"},
-                        {"timestamp_granularities[]": "word"}, {"temperature": "0.2"}):
-            with self.subTest(options=options):
-                response = await self.post(audio, **options)
+        for param, value in (
+            ("response_format", "srt"),
+            ("model", "unavailable"),
+            ("language", "en"),
+            ("prompt", "hint"),
+            ("stream", "true"),
+            ("temperature", "0.2"),
+            ("timestamp_granularities[]", "word"),
+            ("timestamp_granularities", "segment"),
+            ("chunking_strategy", "auto"),
+            ("include[]", "logprobs"),
+            ("include", "logprobs"),
+        ):
+            with self.subTest(param=param):
+                response = await self.post(audio, **{param: value})
                 self.assertEqual(response.status, 400)
-                self.assertIn("error", await response.json())
+                error = (await response.json())["error"]
+                self.assertEqual(error["type"], "invalid_request_error")
+                self.assertEqual(error["param"], param)
+
+    async def test_vad_failures_return_sanitized_json(self):
+        audio = wav_bytes([8192] * 10)
+        detail = "synthetic input details"
+        for target in (
+            patch.object(self.runtime, "create_segmenter", side_effect=RuntimeError(detail)),
+            patch.object(FakeSegmenter, "accept", side_effect=RuntimeError(detail)),
+        ):
+            with self.subTest(target=target.attribute):
+                with target, self.assertLogs(level="WARNING") as logs:
+                    response = await self.post(audio)
+                self.assertEqual(response.status, 500)
+                self.assertEqual(
+                    await response.json(),
+                    {"error": {
+                        "message": "transcription failed",
+                        "type": "server_error",
+                        "code": None,
+                        "param": None,
+                    }},
+                )
+                self.assertNotIn(detail, "\n".join(logs.output))
+        self.assertEqual(self.runtime.seen, [])
+
+    async def test_vad_is_created_and_runs_on_the_same_worker_thread(self):
+        threads = {}
+
+        def create_segmenter():
+            threads["factory"] = get_ident()
+            return FakeSegmenter()
+
+        def split_on_worker(segmenter, samples):
+            threads["split"] = get_ident()
+            return split_speech(segmenter, samples)
+
+        with (
+            patch.object(self.runtime, "create_segmenter", side_effect=create_segmenter),
+            patch("reazonspeech_server.app.split_speech", side_effect=split_on_worker),
+        ):
+            response = await self.post(wav_bytes([8192] * 10))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(threads["factory"], threads["split"])
+        self.assertNotEqual(threads["factory"], get_ident())
 
     async def test_empty_truncated_and_long_pcm_are_rejected(self):
         for audio in (b"", wav_bytes([0] * 10)[:-1]):
