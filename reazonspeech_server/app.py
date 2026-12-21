@@ -164,22 +164,26 @@ async def transcriptions(request):
 
     response_format = form.get("response_format", "json")
     if response_format not in ("json", "text", "verbose_json"):
-        return openai_error(400, "response_format must be json, text or verbose_json")
+        return openai_error(400, "response_format must be json, text or verbose_json",
+                            param="response_format")
     if form.get("model", "") not in ("", runtime.model_name, "whisper-1"):
-        return openai_error(400, "model must be reazonspeech-k2-v2 or the whisper-1 compatibility alias")
+        return openai_error(400, "model must be reazonspeech-k2-v2 or the whisper-1 compatibility alias",
+                            param="model")
     if form.get("language", "") not in ("", "ja"):
-        return openai_error(400, "only Japanese (language=ja) is supported")
+        return openai_error(400, "only Japanese (language=ja) is supported", param="language")
     if form.get("prompt", "") != "":
-        return openai_error(400, "prompt is not supported")
+        return openai_error(400, "prompt is not supported", param="prompt")
     if form.get("stream", "false") not in ("", "false"):
-        return openai_error(400, "streaming file transcription is not supported")
+        return openai_error(400, "streaming file transcription is not supported", param="stream")
     if form.get("temperature", "0") not in ("", "0", "0.0"):
-        return openai_error(400, "only the default temperature is supported")
+        return openai_error(400, "only the default temperature is supported", param="temperature")
     timestamps = form.getall("timestamp_granularities[]", []) + form.getall("timestamp_granularities", [])
     if timestamps and (timestamps != ["segment"] or response_format != "verbose_json"):
-        return openai_error(400, "only segment timestamps with verbose_json are supported")
-    if "chunking_strategy" in form or "include[]" in form or "include" in form:
-        return openai_error(400, "chunking_strategy and include are not supported")
+        param = "timestamp_granularities[]" if "timestamp_granularities[]" in form else "timestamp_granularities"
+        return openai_error(400, "only segment timestamps with verbose_json are supported", param=param)
+    for param in ("chunking_strategy", "include[]", "include"):
+        if param in form:
+            return openai_error(400, "chunking_strategy and include are not supported", param=param)
     try:
         samples = await decode_audio(upload)
     except AudioTooLong as error:
@@ -191,8 +195,16 @@ async def transcriptions(request):
     except ValueError as error:
         return openai_error(400, str(error))
 
+    try:
+        speech_segments = await asyncio.to_thread(
+            lambda: split_speech(runtime.create_segmenter(), samples)
+        )
+    except Exception:
+        logger.warning("file speech segmentation failed")
+        return openai_error(500, "transcription failed")
+
     segments = []
-    for speech, start, end in await asyncio.to_thread(split_speech, runtime.create_segmenter(), samples):
+    for speech, start, end in speech_segments:
         try:
             text = (await runtime.transcribe(speech)).strip()
         except Exception:

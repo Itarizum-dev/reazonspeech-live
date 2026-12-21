@@ -1,15 +1,19 @@
 import asyncio
+import base64
 import io
 import os
+import threading
 import unittest
 import wave
 from unittest.mock import patch
 
 import aiohttp
+import numpy as np
 from aiohttp.test_utils import TestClient, TestServer
 
 from reazonspeech_server.app import create_app
 from reazonspeech_server.config import Settings
+from reazonspeech_server.runtime import ReazonRuntime
 
 
 class Segmenter:
@@ -38,11 +42,11 @@ class FakeRuntime:
         return "日本語"
 
 
-def audio_form():
+def audio_form(pcm=bytes(32)):
     payload = io.BytesIO()
     with wave.open(payload, "wb") as output:
         output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        output.writeframes(bytes(32))
+        output.writeframes(pcm)
     form = aiohttp.FormData()
     form.add_field("file", payload.getvalue(), filename="sample.wav")
     form.add_field("model", "reazonspeech-k2-v2")
@@ -208,3 +212,91 @@ class SharedApiTests(unittest.IsolatedAsyncioTestCase):
             async with client.ws_connect("/", headers=auth) as reopened:
                 await reopened.send_json({"uid": "fixture"})
                 self.assertEqual((await reopened.receive_json())["message"], "SERVER_READY")
+
+    async def test_authenticated_rest_and_websockets_share_inference_without_mixing_audio(self):
+        runtime = ReazonRuntime(Settings(), recognizer=None, sherpa_onnx=None)
+        rest_started = threading.Event()
+        release_rest = threading.Event()
+        websockets_queued = asyncio.Event()
+        acquire = runtime.inference_lock.acquire
+        waiting = 0
+        calls = []
+        transcripts = {0.25: "録音ファイル", -0.5: "従来接続", 0.75: "手動確定"}
+
+        async def observe_acquire():
+            nonlocal waiting
+            if runtime.inference_lock.locked():
+                waiting += 1
+                if waiting == 2:
+                    websockets_queued.set()
+            return await acquire()
+
+        def recognize(samples):
+            calls.append(tuple(samples))
+            if samples[0] == 0.25:
+                rest_started.set()
+                if not release_rest.wait(10):
+                    raise TimeoutError("test failed to release REST inference")
+            return transcripts[samples[0]]
+
+        auth = {"Authorization": "Bearer fixture-key"}
+        app = create_app(runtime, api_key="fixture-key")
+        with (
+            patch.object(runtime, "create_segmenter", side_effect=Segmenter),
+            patch.object(runtime, "_transcribe", side_effect=recognize),
+            patch.object(runtime.inference_lock, "acquire", new=observe_acquire),
+        ):
+            async with (
+                asyncio.timeout(5),
+                TestClient(TestServer(app)) as client,
+                client.ws_connect("/ws", headers=auth) as legacy,
+                client.ws_connect("/v1/realtime?intent=transcription", headers=auth) as realtime,
+            ):
+                await legacy.send_json({"uid": "fixture-legacy"})
+                self.assertEqual((await legacy.receive_json())["message"], "SERVER_READY")
+                session = await realtime.receive_json()
+                self.assertEqual(session["type"], "session.created")
+                self.assertIsNone(session["session"]["audio"]["input"]["turn_detection"])
+
+                wave_samples = np.full(16, 8192, dtype="<i2")
+                rest = asyncio.create_task(client.post(
+                    "/v1/audio/transcriptions", headers=auth, data=audio_form(wave_samples.tobytes())
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(rest_started.wait, 3))
+                    await legacy.send_bytes(np.full(16, -0.5, dtype="<f4").tobytes())
+                    pcm = np.full(24, 24576, dtype="<i2")
+                    await realtime.send_json({
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(pcm.tobytes()).decode("ascii"),
+                    })
+                    await realtime.send_json({"type": "input_audio_buffer.commit"})
+                    await websockets_queued.wait()
+                    self.assertEqual(calls, [(0.25,) * 16])
+                    self.assertFalse(rest.done())
+
+                    release_rest.set()
+                    async with await rest as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(await response.json(), {"text": "録音ファイル"})
+                    result = await legacy.receive_json()
+                    self.assertEqual(result["uid"], "fixture-legacy")
+                    segment, = result["segments"]
+                    self.assertEqual(segment["text"], "従来接続")
+                    self.assertIs(segment["completed"], True)
+                    committed = await realtime.receive_json()
+                    self.assertEqual(committed["type"], "input_audio_buffer.committed")
+                    for kind in ("conversation.item.added", "conversation.item.done"):
+                        item = await realtime.receive_json()
+                        self.assertEqual(item["type"], kind)
+                        self.assertEqual(item["item"]["id"], committed["item_id"])
+                    result = await realtime.receive_json()
+                    self.assertEqual(result["type"], "conversation.item.input_audio_transcription.completed")
+                    self.assertEqual(result["item_id"], committed["item_id"])
+                    self.assertEqual(result["transcript"], "手動確定")
+                    self.assertCountEqual(calls, [(0.25,) * 16, (-0.5,) * 16, (0.75,) * 16])
+                finally:
+                    release_rest.set()
+                    if not rest.done():
+                        rest.cancel()
+                    await asyncio.gather(rest, return_exceptions=True)
